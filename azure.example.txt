@@ -1,0 +1,8 @@
+# Copy this file to azure.txt at the repository root and fill in real values.
+# The evaluation harnesses default to ./azure.txt unless AZURE_CONFIG_PATH is set.
+
+endpoint=https://your-resource-name.openai.azure.com
+key=replace-with-your-azure-openai-key
+model_name=gpt-4.1-mini
+deployment=gpt-4.1-mini
+api_version=2025-01-01-preview

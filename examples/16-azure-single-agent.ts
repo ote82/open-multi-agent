@@ -8,15 +8,15 @@
  *   npx tsx examples/16-azure-single-agent.ts
  *
  * Optional environment overrides:
- *   AZURE_CONFIG_PATH - path to the config file
+ *   AZURE_CONFIG_PATH - path to the config file (defaults to ./azure.txt)
  *   AZURE_QUESTION    - skips the interactive prompt when set
  */
 
 import { readFile } from 'node:fs/promises'
-import path from 'node:path'
 import { stdin as input, stdout as output } from 'node:process'
 import { createInterface } from 'node:readline/promises'
 
+import { getDefaultAzureConfigPath } from './lib/azure-paths.js'
 import { OpenMultiAgent } from '../src/index.js'
 import type { OrchestratorEvent } from '../src/types.js'
 
@@ -111,8 +111,7 @@ function onProgress(event: OrchestratorEvent): void {
   }
 }
 
-const defaultConfigPath = path.resolve(process.cwd(), '..', 'azure.txt')
-const configPath = process.env['AZURE_CONFIG_PATH'] ?? defaultConfigPath
+const configPath = process.env['AZURE_CONFIG_PATH'] ?? getDefaultAzureConfigPath()
 const config = parseAzureConfig(await readFile(configPath, 'utf8'))
 const question = await readQuestion()
 

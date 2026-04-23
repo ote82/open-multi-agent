@@ -11,8 +11,11 @@
  * Run:
  *   npm run example:azure-collaborative-team
  *
+ * Default corpus root:
+ *   examples/fixtures/azure-export-corpus
+ *
  * Optional environment overrides:
- *   AZURE_CONFIG_PATH - path to the Azure config file
+ *   AZURE_CONFIG_PATH - path to the Azure config file (defaults to ./azure.txt)
  *   AZURE_QUESTION    - skip the interactive prompt when set
  *   AZURE_SOURCE_HINT - optional preferred source hint such as "JIRA" or "Confluence"
  *   EXPORT_ROOT       - override the document export root
@@ -23,6 +26,7 @@ import { stdin as input, stdout as output } from 'node:process'
 import { createInterface } from 'node:readline/promises'
 
 import {
+  DEFAULT_EXPORT_ROOT,
   createAzureCollaborativeTeamRunner,
   getDefaultAzureConfigPath,
 } from './lib/azure-collaborative-team.js'
@@ -50,7 +54,7 @@ if (!question) {
 }
 
 const configPath = process.env['AZURE_CONFIG_PATH'] ?? getDefaultAzureConfigPath()
-const exportRoot = path.resolve(process.env['EXPORT_ROOT'] ?? 'd:\\Repos\\haysaidocs\\final_source')
+const exportRoot = path.resolve(process.env['EXPORT_ROOT'] ?? DEFAULT_EXPORT_ROOT)
 const sourceHint = process.env['AZURE_SOURCE_HINT']?.trim()
 const runner = await createAzureCollaborativeTeamRunner({ configPath, exportRoot })
 

@@ -6,6 +6,12 @@ import { AzureOpenAI } from 'openai'
 import { z } from 'zod'
 
 import {
+  AZURE_CONFIG_EXAMPLE_PATH,
+  DEFAULT_EXPORT_ROOT,
+  getDefaultAzureConfigPath,
+  validateAzureExportRoot,
+} from './azure-paths.js'
+import {
   Agent,
   AgentPool,
   ToolExecutor,
@@ -46,6 +52,31 @@ export interface AzureExportTeamRunResult {
   readonly tokenUsage: TokenUsage
   readonly researchResults: Map<string, AgentRunResult>
   readonly finalResult?: AgentRunResult
+  readonly imageAnalysisEvents: readonly AzureImageAnalysisEvent[]
+  readonly imageAnswerUsage: readonly AzureImageAnswerUsage[]
+}
+
+export type AzureImageAnalysisSource = 'sidecar' | 'vision'
+export type AzureImageUsageMode = 'none' | 'final_tool_call' | 'path_cited' | 'content_overlap'
+
+export interface AzureImageAnalysisEvent {
+  readonly agent: string
+  readonly imagePath: string
+  readonly source: AzureImageAnalysisSource
+  readonly success: boolean
+  readonly referencedPath: string
+  readonly questionContext?: string
+  readonly summary: string
+}
+
+export interface AzureImageAnswerUsage {
+  readonly agent: string
+  readonly imagePath: string
+  readonly source: AzureImageAnalysisSource
+  readonly usedInAnswer: boolean
+  readonly usageMode: AzureImageUsageMode
+  readonly matchedPaths: readonly string[]
+  readonly matchedTerms: readonly string[]
 }
 
 export interface AzureExportTeamRunner {
@@ -63,8 +94,7 @@ export interface CreateAzureExportTeamRunnerOptions {
   configPath?: string
   exportRoot?: string
 }
-
-export const DEFAULT_EXPORT_ROOT = 'd:\\Repos\\haysaidocs\\final_source'
+export { DEFAULT_EXPORT_ROOT, getDefaultAzureConfigPath } from './azure-paths.js'
 
 const TEXT_EXTENSIONS = new Set([
   '',
@@ -83,6 +113,44 @@ const ZERO_USAGE: TokenUsage = { input_tokens: 0, output_tokens: 0 }
 const RIPGREP_LITERAL_MAX_MATCHES_PER_FILE = 20
 const DEFAULT_COMPRESS_TOOL_RESULTS_MIN_CHARS = 1_200
 const DEFAULT_CONTEXT_COMPACT_MAX_TOKENS = 16_000
+const IMAGE_USAGE_STOP_WORDS = new Set([
+  'about',
+  'after',
+  'before',
+  'below',
+  'button',
+  'confluence',
+  'described',
+  'export',
+  'field',
+  'image',
+  'issue',
+  'jira',
+  'label',
+  'line',
+  'lines',
+  'list',
+  'notes',
+  'panel',
+  'screen',
+  'screenshot',
+  'shows',
+  'shown',
+  'sidecar',
+  'summary',
+  'table',
+  'text',
+  'value',
+  'vision',
+  'visible',
+  'with',
+])
+
+interface ActiveImageLoggingRun {
+  readonly question: string
+  readonly logger?: (message: string) => void
+  readonly imageAnalysisEvents: AzureImageAnalysisEvent[]
+}
 
 function parsePositiveIntegerEnv(name: string): number | undefined {
   const raw = process.env[name]?.trim()
@@ -126,10 +194,6 @@ function buildCostControlAgentOptions(): Pick<
         }
       : {}),
   }
-}
-
-export function getDefaultAzureConfigPath(cwd: string = process.cwd()): string {
-  return path.resolve(cwd, '..', 'azure.txt')
 }
 
 export function stripQuotes(value: string): string {
@@ -213,7 +277,159 @@ export function parseAzureConfig(raw: string): AzureConfig {
 }
 
 export async function loadAzureConfig(configPath: string): Promise<AzureConfig> {
-  return parseAzureConfig(await readFile(configPath, 'utf8'))
+  try {
+    return parseAzureConfig(await readFile(configPath, 'utf8'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(
+        [
+          `Azure config not found: ${configPath}`,
+          `Create it from ${AZURE_CONFIG_EXAMPLE_PATH} or set AZURE_CONFIG_PATH.`,
+        ].join(' '),
+      )
+    }
+    throw error
+  }
+}
+
+function normalizeUsageText(text: string): string {
+  return text
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s./\\_-]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function truncateForLog(text: string, maxChars: number = 160): string {
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  if (normalized.length <= maxChars) return normalized
+  return `${normalized.slice(0, maxChars - 3)}...`
+}
+
+function extractImageSummaryBody(summary: string): string {
+  const trimmed = summary.trim()
+  const lines = trimmed.split(/\r?\n/)
+
+  if (lines[0]?.startsWith('Image summary from sidecar markdown:')) {
+    return lines.slice(2).join('\n').trim()
+  }
+  if (lines[0]?.startsWith('Vision summary for ')) {
+    return lines.slice(2).join('\n').trim()
+  }
+
+  return trimmed
+}
+
+function buildPathCandidates(filePath: string): string[] {
+  const basename = path.basename(filePath)
+  const basenameWithoutExtension = path.basename(filePath, path.extname(filePath))
+  const candidates = [filePath, basename]
+
+  if (
+    basenameWithoutExtension.length >= 8
+    && !['image', 'screenshot', 'screen', 'page', 'attachment'].includes(
+      basenameWithoutExtension.toLowerCase(),
+    )
+  ) {
+    candidates.push(normalizeUsageText(basenameWithoutExtension))
+  }
+
+  return Array.from(new Set(candidates.filter(Boolean)))
+}
+
+function extractSignalTokens(summary: string, question: string): string[] {
+  const normalizedSummary = normalizeUsageText(summary)
+  const questionTokens = new Set(
+    normalizeUsageText(question)
+      .split(' ')
+      .filter(token => token.length >= 4),
+  )
+  const seen = new Set<string>()
+  const tokens: string[] = []
+
+  for (const token of normalizedSummary.split(' ')) {
+    if (token.length < 5) continue
+    if (token.includes('/') || token.includes('\\') || token.includes('.')) continue
+    if (IMAGE_USAGE_STOP_WORDS.has(token)) continue
+    if (questionTokens.has(token)) continue
+    if (seen.has(token)) continue
+    seen.add(token)
+    tokens.push(token)
+    if (tokens.length >= 10) break
+  }
+
+  return tokens
+}
+
+function buildImageAnswerUsage(
+  answer: string,
+  question: string,
+  events: readonly AzureImageAnalysisEvent[],
+  resolvedFinalAgentName: string,
+): AzureImageAnswerUsage[] {
+  const normalizedAnswer = normalizeUsageText(answer)
+
+  return events.map((event) => {
+    if (event.agent === resolvedFinalAgentName && resolvedFinalAgentName === 'exact-answer-verifier') {
+      return {
+        agent: event.agent,
+        imagePath: event.imagePath,
+        source: event.source,
+        usedInAnswer: true,
+        usageMode: 'final_tool_call',
+        matchedPaths: [],
+        matchedTerms: [],
+      } satisfies AzureImageAnswerUsage
+    }
+
+  const pathCandidates = [
+      ...buildPathCandidates(event.imagePath),
+      ...buildPathCandidates(event.referencedPath),
+    ]
+    const matchedPaths = Array.from(new Set(pathCandidates.filter(candidate => (
+      candidate.length >= 6 && normalizedAnswer.includes(normalizeUsageText(candidate))
+    ))))
+
+    if (matchedPaths.length > 0) {
+      return {
+        agent: event.agent,
+        imagePath: event.imagePath,
+        source: event.source,
+        usedInAnswer: true,
+        usageMode: 'path_cited',
+        matchedPaths,
+        matchedTerms: [],
+      } satisfies AzureImageAnswerUsage
+    }
+
+    const signalTokens = extractSignalTokens(extractImageSummaryBody(event.summary), question)
+    const matchedTerms = signalTokens.filter(token => normalizedAnswer.includes(token))
+    const requiredMatches = signalTokens.length >= 6 ? 3 : Math.min(2, signalTokens.length)
+
+    if (requiredMatches > 0 && matchedTerms.length >= requiredMatches) {
+      return {
+        agent: event.agent,
+        imagePath: event.imagePath,
+        source: event.source,
+        usedInAnswer: true,
+        usageMode: 'content_overlap',
+        matchedPaths: [],
+        matchedTerms,
+      } satisfies AzureImageAnswerUsage
+    }
+
+    return {
+      agent: event.agent,
+      imagePath: event.imagePath,
+      source: event.source,
+      usedInAnswer: false,
+      usageMode: 'none',
+      matchedPaths: [],
+      matchedTerms: [],
+    } satisfies AzureImageAnswerUsage
+  })
 }
 
 function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
@@ -517,6 +733,7 @@ export async function createAzureExportTeamRunner(
 ): Promise<AzureExportTeamRunner> {
   const configPath = options.configPath ?? getDefaultAzureConfigPath()
   const exportRoot = path.resolve(options.exportRoot ?? DEFAULT_EXPORT_ROOT)
+  validateAzureExportRoot(exportRoot)
   const config = await loadAzureConfig(configPath)
 
   process.env['OPENAI_API_VERSION'] = config.apiVersion
@@ -528,19 +745,13 @@ export async function createAzureExportTeamRunner(
     jira: path.join(exportRoot, 'jira'),
   } satisfies Record<Exclude<ScopeName, 'all'>, string>
 
-  for (const scopePath of Object.values(scopeRoots)) {
-    const info = await stat(scopePath).catch(() => null)
-    if (!info?.isDirectory()) {
-      throw new Error(`Missing expected export folder: ${scopePath}`)
-    }
-  }
-
   const fileIndex = await buildCorpusIndex(exportRoot, scopeRoots)
   const visionClient = new AzureOpenAI({
     apiKey: config.key,
     baseURL: normalizeAzureBaseURL(config.endpoint),
     apiVersion: config.apiVersion,
   })
+  let activeImageRun: ActiveImageLoggingRun | null = null
 
   const findExportFilesTool = defineTool({
     name: 'find_export_files',
@@ -650,10 +861,11 @@ export async function createAzureExportTeamRunner(
         .optional()
         .describe('Optional user question or sub-question to focus the image analysis.'),
     }),
-    execute: async ({ path: requestedPath, questionContext }) => {
+    execute: async ({ path: requestedPath, questionContext }, context) => {
       try {
         const resolvedPath = normalizeInputPath(requestedPath, exportRoot)
         const extension = path.extname(resolvedPath).toLowerCase()
+        const agentName = context.agent.name
 
         if (!IMAGE_EXTENSIONS.has(extension)) {
           return {
@@ -666,17 +878,35 @@ export async function createAzureExportTeamRunner(
         const sidecarExists = await stat(sidecarPath).then(info => info.isFile()).catch(() => false)
 
         if (sidecarExists) {
+          activeImageRun?.logger?.(
+            `[IMAGE] ${agentName} using sidecar description for ${resolvedPath} (${sidecarPath})` +
+              (questionContext ? ` | focus: ${truncateForLog(questionContext, 120)}` : ''),
+          )
           const sidecarText = await readFile(sidecarPath, 'utf8')
+          const summary = [
+            `Image summary from sidecar markdown: ${sidecarPath}`,
+            '',
+            sidecarText.trim(),
+          ].join('\n')
+          activeImageRun?.imageAnalysisEvents.push({
+            agent: agentName,
+            imagePath: resolvedPath,
+            source: 'sidecar',
+            success: true,
+            referencedPath: sidecarPath,
+            ...(questionContext ? { questionContext } : {}),
+            summary,
+          })
           return {
-            data: [
-              `Image summary from sidecar markdown: ${sidecarPath}`,
-              '',
-              sidecarText.trim(),
-            ].join('\n'),
+            data: summary,
             isError: false,
           }
         }
 
+        activeImageRun?.logger?.(
+          `[IMAGE] ${agentName} sending image to Azure vision: ${resolvedPath}` +
+            (questionContext ? ` | focus: ${truncateForLog(questionContext, 120)}` : ''),
+        )
         const imageBuffer = await readFile(resolvedPath)
         const completion = await visionClient.chat.completions.create({
           model: config.deployment,
@@ -706,12 +936,28 @@ export async function createAzureExportTeamRunner(
 
         const message = completion.choices[0]?.message?.content?.trim()
         if (message) {
+          const summary = `Vision summary for ${resolvedPath}\n\n${message}`
+          activeImageRun?.imageAnalysisEvents.push({
+            agent: agentName,
+            imagePath: resolvedPath,
+            source: 'vision',
+            success: true,
+            referencedPath: resolvedPath,
+            ...(questionContext ? { questionContext } : {}),
+            summary,
+          })
+          activeImageRun?.logger?.(
+            `[IMAGE] ${agentName} received vision summary for ${resolvedPath}: ${truncateForLog(message)}`,
+          )
           return {
-            data: `Vision summary for ${resolvedPath}\n\n${message}`,
+            data: summary,
             isError: false,
           }
         }
 
+        activeImageRun?.logger?.(
+          `[IMAGE] ${agentName} image analysis returned no text for ${resolvedPath}`,
+        )
         return {
           data: `The image was analyzed but no textual description was returned for ${resolvedPath}.`,
           isError: true,
@@ -720,6 +966,9 @@ export async function createAzureExportTeamRunner(
         const resolvedPath = path.isAbsolute(requestedPath)
           ? requestedPath
           : path.resolve(exportRoot, requestedPath)
+        activeImageRun?.logger?.(
+          `[IMAGE] image analysis failed for ${resolvedPath}: ${truncateForLog(err instanceof Error ? err.message : String(err))}`,
+        )
         return {
           data: [
             `Image analysis fallback for ${resolvedPath}`,
@@ -867,175 +1116,201 @@ export async function createAzureExportTeamRunner(
     ): Promise<AzureExportTeamRunResult> {
       await pool.shutdown()
 
-      logger?.('Running research team...')
-      const sourceSelection = parseSourceHint(sourceHint)
-      const researchGuidance = buildResearchGuidance(question)
-
-      const researchPrompts: Array<{ readonly agent: string, readonly prompt: string }> = [
-        {
-          agent: 'confluence-researcher',
-          prompt: [
-            `User question: ${question}`,
-            sourceSelection.normalized ? `Preferred sources: ${sourceSelection.normalized}` : 'Preferred sources: all available sources',
-            researchGuidance,
-            '',
-            `Primary source root: ${scopeRoots.confluence}`,
-            '',
-            'Research only the Confluence export and return:',
-            '1. A short answer from Confluence evidence only.',
-            '2. Bullet evidence with exact file paths.',
-            '3. Any screenshots or image-derived findings that matter.',
-            '4. Open questions or uncertainty.',
-          ].join('\n'),
-        },
-        {
-          agent: 'jira-researcher',
-          prompt: [
-            `User question: ${question}`,
-            sourceSelection.normalized ? `Preferred sources: ${sourceSelection.normalized}` : 'Preferred sources: all available sources',
-            researchGuidance,
-            '',
-            `Primary source root: ${scopeRoots.jira}`,
-            '',
-            'Research only the Jira export and return:',
-            '1. A short answer from Jira evidence only.',
-            '2. Relevant issues, statuses, and comments with exact file paths.',
-            '3. Screenshot findings if useful.',
-            '4. Open questions or uncertainty.',
-          ].join('\n'),
-        },
-        {
-          agent: 'calc-logic-researcher',
-          prompt: [
-            `User question: ${question}`,
-            sourceSelection.normalized ? `Preferred sources: ${sourceSelection.normalized}` : 'Preferred sources: all available sources',
-            researchGuidance,
-            '',
-            `Primary source root: ${scopeRoots.calc_logic}`,
-            '',
-            'Research only the calc_logic export and return:',
-            '1. Any calculation or forecast logic relevant to the question.',
-            '2. Bullet evidence with exact file paths.',
-            '3. Any uncertainty due to OCR or slide format.',
-          ].join('\n'),
-        },
-      ]
-
-      const researchResults = await pool.runParallel(researchPrompts)
-
-      for (const prompt of researchPrompts) {
-        const result = researchResults.get(prompt.agent)
-        const status = result?.success ? 'OK' : 'FAILED'
-        logger?.(`[${status}] ${prompt.agent}`)
+      const imageAnalysisEvents: AzureImageAnalysisEvent[] = []
+      activeImageRun = {
+        question,
+        logger,
+        imageAnalysisEvents,
       }
 
-      let totalUsage = ZERO_USAGE
-      for (const result of researchResults.values()) {
-        totalUsage = addUsage(totalUsage, result.tokenUsage)
-      }
+      try {
+        logger?.('Running research team...')
+        const sourceSelection = parseSourceHint(sourceHint)
+        const researchGuidance = buildResearchGuidance(question)
 
-      const successfulResearch = Array.from(researchResults.values()).filter(result => result.success)
-      if (successfulResearch.length === 0) {
-        const errorText = researchPrompts
-          .map((prompt) => {
-            const result = researchResults.get(prompt.agent)
-            return `${prompt.agent}\n${result?.output ?? 'No result'}`
+        const researchPrompts: Array<{ readonly agent: string, readonly prompt: string }> = [
+          {
+            agent: 'confluence-researcher',
+            prompt: [
+              `User question: ${question}`,
+              sourceSelection.normalized ? `Preferred sources: ${sourceSelection.normalized}` : 'Preferred sources: all available sources',
+              researchGuidance,
+              '',
+              `Primary source root: ${scopeRoots.confluence}`,
+              '',
+              'Research only the Confluence export and return:',
+              '1. A short answer from Confluence evidence only.',
+              '2. Bullet evidence with exact file paths.',
+              '3. Any screenshots or image-derived findings that matter.',
+              '4. Open questions or uncertainty.',
+            ].join('\n'),
+          },
+          {
+            agent: 'jira-researcher',
+            prompt: [
+              `User question: ${question}`,
+              sourceSelection.normalized ? `Preferred sources: ${sourceSelection.normalized}` : 'Preferred sources: all available sources',
+              researchGuidance,
+              '',
+              `Primary source root: ${scopeRoots.jira}`,
+              '',
+              'Research only the Jira export and return:',
+              '1. A short answer from Jira evidence only.',
+              '2. Relevant issues, statuses, and comments with exact file paths.',
+              '3. Screenshot findings if useful.',
+              '4. Open questions or uncertainty.',
+            ].join('\n'),
+          },
+          {
+            agent: 'calc-logic-researcher',
+            prompt: [
+              `User question: ${question}`,
+              sourceSelection.normalized ? `Preferred sources: ${sourceSelection.normalized}` : 'Preferred sources: all available sources',
+              researchGuidance,
+              '',
+              `Primary source root: ${scopeRoots.calc_logic}`,
+              '',
+              'Research only the calc_logic export and return:',
+              '1. Any calculation or forecast logic relevant to the question.',
+              '2. Bullet evidence with exact file paths.',
+              '3. Any uncertainty due to OCR or slide format.',
+            ].join('\n'),
+          },
+        ]
+
+        const researchResults = await pool.runParallel(researchPrompts)
+
+        for (const prompt of researchPrompts) {
+          const result = researchResults.get(prompt.agent)
+          const status = result?.success ? 'OK' : 'FAILED'
+          logger?.(`[${status}] ${prompt.agent}`)
+        }
+
+        let totalUsage = ZERO_USAGE
+        for (const result of researchResults.values()) {
+          totalUsage = addUsage(totalUsage, result.tokenUsage)
+        }
+
+        const successfulResearch = Array.from(researchResults.values()).filter(result => result.success)
+        if (successfulResearch.length === 0) {
+          const errorText = researchPrompts
+            .map((prompt) => {
+              const result = researchResults.get(prompt.agent)
+              return `${prompt.agent}\n${result?.output ?? 'No result'}`
+            })
+            .join('\n\n')
+
+          return {
+            success: false,
+            question,
+            answer: errorText,
+            tokenUsage: totalUsage,
+            researchResults,
+            imageAnalysisEvents,
+            imageAnswerUsage: [],
+          }
+        }
+
+        logger?.('Synthesizing final answer...')
+
+        const memoSections = [
+          ['confluence-researcher', 'Confluence'],
+          ['jira-researcher', 'Jira'],
+          ['calc-logic-researcher', 'Calc logic'],
+        ]
+          .map(([agentName, label]) => {
+            const result = researchResults.get(agentName!)
+            return result
+              ? summarizeAgentResult(result, label!)
+              : `${label}: NOT AVAILABLE`
           })
-          .join('\n\n')
 
-        return {
-          success: false,
-          question,
-          answer: errorText,
-          tokenUsage: totalUsage,
-          researchResults,
-        }
-      }
-
-      logger?.('Synthesizing final answer...')
-
-      const memoSections = [
-        ['confluence-researcher', 'Confluence'],
-        ['jira-researcher', 'Jira'],
-        ['calc-logic-researcher', 'Calc logic'],
-      ]
-        .map(([agentName, label]) => {
-          const result = researchResults.get(agentName!)
-          return result
-            ? summarizeAgentResult(result, label!)
-            : `${label}: NOT AVAILABLE`
-        })
-
-      const synthesisPrompt = [
-        `User question: ${question}`,
-        sourceSelection.normalized ? `Preferred sources: ${sourceSelection.normalized}` : 'Preferred sources: all available sources',
-        researchGuidance,
-        '',
-        'Research memos:',
-        '',
-        memoSections.join('\n\n'),
-        '',
-        'Write a final answer that:',
-        '- Answers the question directly.',
-        '- Uses only evidence present in the memos.',
-        '- Notes disagreement or missing evidence.',
-        '- Includes exact file paths for the most important evidence.',
-      ].join('\n')
-
-      const finalResult = await pool.run('answer-synthesizer', synthesisPrompt)
-      totalUsage = addUsage(totalUsage, finalResult.tokenUsage)
-
-      if (!finalResult.success) {
-        return {
-          success: false,
-          question,
-          answer: finalResult.output,
-          tokenUsage: totalUsage,
-          researchResults,
-          finalResult,
-        }
-      }
-
-      let resolvedFinalResult = finalResult
-      if (answerNeedsVerificationReplacement(finalResult.output)) {
-        logger?.('Verifying exact final answer...')
-
-        const verificationPrompt = [
+        const synthesisPrompt = [
           `User question: ${question}`,
           sourceSelection.normalized ? `Preferred sources: ${sourceSelection.normalized}` : 'Preferred sources: all available sources',
           researchGuidance,
           '',
-          '## Draft Final Answer',
-          finalResult.output,
+          'Research memos:',
           '',
-          '## Research Memos',
           memoSections.join('\n\n'),
           '',
-          '## Verification Instructions',
-          'Return a corrected final answer in the same direct style.',
-          'Check exact formulas, operand order, signs, priority/order sequences, complete lists/KPIs, direct-adjustment criteria, and source-vs-location wording.',
-          'Do not broaden a direct answer with tangential variants, proposed/new items, or secondary edge cases that are not needed to answer the question.',
-          'For lists, prefer the strongest self-contained list/table over scattered later mentions.',
-          'If the draft says evidence is missing, run one focused search/read check before preserving that claim.',
-          'If a memo cites a screenshot or local attachment that likely contains the answer, inspect it before finalizing.',
-          'Do not add unsupported background. Cite exact export file paths.',
+          'Write a final answer that:',
+          '- Answers the question directly.',
+          '- Uses only evidence present in the memos.',
+          '- Notes disagreement or missing evidence.',
+          '- Includes exact file paths for the most important evidence.',
         ].join('\n')
 
-        const verifiedResult = await pool.run('exact-answer-verifier', verificationPrompt)
-        totalUsage = addUsage(totalUsage, verifiedResult.tokenUsage)
+        const finalResult = await pool.run('answer-synthesizer', synthesisPrompt)
+        totalUsage = addUsage(totalUsage, finalResult.tokenUsage)
 
-        if (verifiedResult.success && verifiedResult.output.trim().length > 0) {
-          resolvedFinalResult = verifiedResult
+        if (!finalResult.success) {
+          return {
+            success: false,
+            question,
+            answer: finalResult.output,
+            tokenUsage: totalUsage,
+            researchResults,
+            finalResult,
+            imageAnalysisEvents,
+            imageAnswerUsage: [],
+          }
         }
-      }
 
-      return {
-        success: true,
-        question,
-        answer: resolvedFinalResult.output,
-        tokenUsage: totalUsage,
-        researchResults,
-        finalResult: resolvedFinalResult,
+        let resolvedFinalResult = finalResult
+        let resolvedFinalAgentName = 'answer-synthesizer'
+        if (answerNeedsVerificationReplacement(finalResult.output)) {
+          logger?.('Verifying exact final answer...')
+
+          const verificationPrompt = [
+            `User question: ${question}`,
+            sourceSelection.normalized ? `Preferred sources: ${sourceSelection.normalized}` : 'Preferred sources: all available sources',
+            researchGuidance,
+            '',
+            '## Draft Final Answer',
+            finalResult.output,
+            '',
+            '## Research Memos',
+            memoSections.join('\n\n'),
+            '',
+            '## Verification Instructions',
+            'Return a corrected final answer in the same direct style.',
+            'Check exact formulas, operand order, signs, priority/order sequences, complete lists/KPIs, direct-adjustment criteria, and source-vs-location wording.',
+            'Do not broaden a direct answer with tangential variants, proposed/new items, or secondary edge cases that are not needed to answer the question.',
+            'For lists, prefer the strongest self-contained list/table over scattered later mentions.',
+            'If the draft says evidence is missing, run one focused search/read check before preserving that claim.',
+            'If a memo cites a screenshot or local attachment that likely contains the answer, inspect it before finalizing.',
+            'Do not add unsupported background. Cite exact export file paths.',
+          ].join('\n')
+
+          const verifiedResult = await pool.run('exact-answer-verifier', verificationPrompt)
+          totalUsage = addUsage(totalUsage, verifiedResult.tokenUsage)
+
+          if (verifiedResult.success && verifiedResult.output.trim().length > 0) {
+            resolvedFinalResult = verifiedResult
+            resolvedFinalAgentName = 'exact-answer-verifier'
+          }
+        }
+
+        const imageAnswerUsage = buildImageAnswerUsage(
+          resolvedFinalResult.output,
+          question,
+          imageAnalysisEvents,
+          resolvedFinalAgentName,
+        )
+
+        return {
+          success: true,
+          question,
+          answer: resolvedFinalResult.output,
+          tokenUsage: totalUsage,
+          researchResults,
+          finalResult: resolvedFinalResult,
+          imageAnalysisEvents,
+          imageAnswerUsage,
+        }
+      } finally {
+        activeImageRun = null
       }
     },
   }

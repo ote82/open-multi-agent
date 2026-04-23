@@ -1,0 +1,24 @@
+# Copy to tests/e2e/azure-e2e.local.txt and edit as needed.
+# This file is loaded automatically by both Azure E2E harnesses.
+# Explicit shell environment variables still win over values defined here.
+
+# Azure connection
+AZURE_CONFIG_PATH=./azure.txt
+
+# Corpus and benchmark input
+EXPORT_ROOT=./examples/fixtures/azure-export-corpus
+EVAL_INPUT_CSV=./tests/e2e/fixtures/azure-eval-sample.csv
+EVAL_OUTPUT_CSV=./tests/e2e/output/azure-export-team-results.csv
+EVAL_LIMIT=10
+
+# Cost reporting
+AZURE_INPUT_PRICE_EUR_PER_1M_TOKENS=1.52
+AZURE_CACHED_INPUT_PRICE_EUR_PER_1M_TOKENS=0.16
+AZURE_OUTPUT_PRICE_EUR_PER_1M_TOKENS=12.16
+
+# Optional agent cost controls (disabled by default)
+# AZURE_AGENT_MAX_TOOL_OUTPUT_CHARS=12000
+# AZURE_AGENT_COMPRESS_TOOL_RESULTS=1
+# AZURE_AGENT_COMPRESS_TOOL_RESULTS_MIN_CHARS=1200
+# AZURE_AGENT_CONTEXT_COMPACT=1
+# AZURE_AGENT_CONTEXT_COMPACT_MAX_TOKENS=16000

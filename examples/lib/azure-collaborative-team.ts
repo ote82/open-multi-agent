@@ -6,6 +6,12 @@ import { AzureOpenAI } from 'openai'
 import { z } from 'zod'
 
 import {
+  AZURE_CONFIG_EXAMPLE_PATH,
+  DEFAULT_EXPORT_ROOT,
+  getDefaultAzureConfigPath,
+  validateAzureExportRoot,
+} from './azure-paths.js'
+import {
   OpenMultiAgent,
   defineTool,
   type Team,
@@ -69,8 +75,7 @@ export interface CreateAzureCollaborativeTeamRunnerOptions {
   configPath?: string
   exportRoot?: string
 }
-
-export const DEFAULT_EXPORT_ROOT = 'd:\\Repos\\haysaidocs\\final_source'
+export { DEFAULT_EXPORT_ROOT, getDefaultAzureConfigPath } from './azure-paths.js'
 
 const TEXT_EXTENSIONS = new Set([
   '',
@@ -132,10 +137,6 @@ function buildCostControlAgentOptions(): Pick<
   }
 }
 
-export function getDefaultAzureConfigPath(cwd: string = process.cwd()): string {
-  return path.resolve(cwd, '..', 'azure.txt')
-}
-
 export function stripQuotes(value: string): string {
   const trimmed = value.trim()
   if (
@@ -188,7 +189,19 @@ export function parseAzureConfig(raw: string): AzureConfig {
 }
 
 export async function loadAzureConfig(configPath: string): Promise<AzureConfig> {
-  return parseAzureConfig(await readFile(configPath, 'utf8'))
+  try {
+    return parseAzureConfig(await readFile(configPath, 'utf8'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(
+        [
+          `Azure config not found: ${configPath}`,
+          `Create it from ${AZURE_CONFIG_EXAMPLE_PATH} or set AZURE_CONFIG_PATH.`,
+        ].join(' '),
+      )
+    }
+    throw error
+  }
 }
 
 function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
@@ -2420,6 +2433,7 @@ export async function createAzureCollaborativeTeamRunner(
 ): Promise<AzureCollaborativeTeamRunner> {
   const configPath = options.configPath ?? getDefaultAzureConfigPath()
   const exportRoot = path.resolve(options.exportRoot ?? DEFAULT_EXPORT_ROOT)
+  validateAzureExportRoot(exportRoot)
   const config = await loadAzureConfig(configPath)
 
   process.env['OPENAI_API_VERSION'] = config.apiVersion
@@ -2430,13 +2444,6 @@ export async function createAzureCollaborativeTeamRunner(
     confluence: path.join(exportRoot, 'confluence'),
     jira: path.join(exportRoot, 'jira'),
   } satisfies Record<Exclude<ScopeName, 'all'>, string>
-
-  for (const scopePath of Object.values(scopeRoots)) {
-    const info = await stat(scopePath).catch(() => null)
-    if (!info?.isDirectory()) {
-      throw new Error(`Missing expected export folder: ${scopePath}`)
-    }
-  }
 
   const fileIndex = await buildCorpusIndex(exportRoot, scopeRoots)
   const visionClient = new AzureOpenAI({

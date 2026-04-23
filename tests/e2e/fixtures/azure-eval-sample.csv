@@ -1,0 +1,5 @@
+question,expectedAnswer,sourceHint
+Which feature flag enables delta payroll export?,EnableDeltaPayrollExport,Confluence
+Which database table stores payroll export header rows?,dbo.PayrollExportHeader,calc_logic
+How are overtime minutes below 15 handled before export?,"They are rounded down to 0 minutes and are not exported as overtime.",calc_logic
+Which Jira issue added gross cost center to the payroll export line?,PAY-241,Jira

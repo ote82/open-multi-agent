@@ -1,5 +1,7 @@
 # Azure Collaborative Team
 
+Setup and local fixture details live in [`docs/azure-e2e-setup.md`](./azure-e2e-setup.md).
+
 This workflow is a separate example from `azure-export-team`.
 
 Its goal is not just to query the export corpus, but to exercise the framework's multi-agent features more aggressively:

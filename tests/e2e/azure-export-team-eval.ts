@@ -9,11 +9,12 @@
  *   npm run test:e2e:azure-export-team
  *
  * Optional environment overrides:
- *   EVAL_INPUT_CSV                   - input CSV path
- *   EVAL_OUTPUT_CSV                  - output CSV path
- *   EVAL_LIMIT                       - max number of rows to evaluate
- *   AZURE_CONFIG_PATH                - Azure config path
- *   EXPORT_ROOT                      - export root
+ *   local file: tests/e2e/azure-e2e.local.txt       - optional gitignored key=value file loaded before reading env
+ *   EVAL_INPUT_CSV                   - input CSV path (defaults to tests/e2e/fixtures/azure-eval-sample.csv)
+ *   EVAL_OUTPUT_CSV                  - output CSV path (defaults to tests/e2e/output/)
+ *   EVAL_LIMIT                       - max number of CSV rows to evaluate; e.g. 10 runs only the first 10 rows
+ *   AZURE_CONFIG_PATH                - Azure config path (defaults to ./azure.txt)
+ *   EXPORT_ROOT                      - export root (defaults to examples/fixtures/azure-export-corpus)
  *   AZURE_INPUT_PRICE_EUR_PER_1M_TOKENS        - uncached input-token price in EUR
  *   AZURE_CACHED_INPUT_PRICE_EUR_PER_1M_TOKENS - cached input-token price in EUR
  *   AZURE_OUTPUT_PRICE_EUR_PER_1M_TOKENS       - output-token price in EUR
@@ -24,17 +25,25 @@
  *   AZURE_AGENT_CONTEXT_COMPACT_MAX_TOKENS      - estimated-token threshold for compaction when enabled (default: 16000)
  */
 
-import { readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 import { AzureOpenAI } from 'openai'
 
 import {
+  type AzureImageAnalysisEvent,
+  type AzureImageAnswerUsage,
+  DEFAULT_EXPORT_ROOT,
   createAzureExportTeamRunner,
   getDefaultAzureConfigPath,
 } from '../../examples/lib/azure-export-team.js'
+import {
+  DEFAULT_EVAL_INPUT_CSV,
+  DEFAULT_EVAL_OUTPUT_DIR,
+} from '../../examples/lib/azure-paths.js'
 import { getCachedPromptTokens } from '../../src/llm/openai-common.js'
 import type { TokenUsage } from '../../src/types.js'
+import { loadLocalEnvFile } from './local-env.js'
 
 interface EvaluationRow {
   question: string
@@ -70,6 +79,12 @@ interface OutputRow {
   total_cached_input_tokens: string
   total_output_tokens: string
   estimated_cost_eur: string
+  image_analysis_count: string
+  image_vision_count: string
+  image_sidecar_count: string
+  answer_used_image_description: string
+  answer_image_usage_modes: string
+  answer_image_usage_paths: string
 }
 
 const ZERO_USAGE: TokenUsage = { input_tokens: 0, output_tokens: 0 }
@@ -77,11 +92,22 @@ const LENIENT_SCORE_THRESHOLD = 0.3
 const DEFAULT_INPUT_PRICE_EUR_PER_1M_TOKENS = 1.52
 const DEFAULT_CACHED_INPUT_PRICE_EUR_PER_1M_TOKENS = 0.16
 const DEFAULT_OUTPUT_PRICE_EUR_PER_1M_TOKENS = 12.16
+const DEFAULT_LOCAL_ENV_PATH = path.resolve('tests/e2e/azure-e2e.local.txt')
 
 interface TokenPrices {
   inputPer1M: number
   cachedInputPer1M: number
   outputPer1M: number
+}
+
+interface ImageAggregate {
+  analyses: number
+  visionAnalyses: number
+  sidecarAnalyses: number
+  analysisRows: Set<number>
+  answerUsedRows: Set<number>
+  agents: Set<string>
+  usageModes: Map<string, number>
 }
 
 function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
@@ -122,6 +148,61 @@ function formatVerdict(isCorrect: boolean): string {
   return isCorrect ? 'CORRECT' : 'INCORRECT'
 }
 
+function summarizeImageUsageModes(usages: readonly AzureImageAnswerUsage[]): string {
+  const used = usages.filter(usage => usage.usedInAnswer)
+  if (used.length === 0) return 'none'
+
+  const counts = new Map<string, number>()
+  for (const usage of used) {
+    counts.set(usage.usageMode, (counts.get(usage.usageMode) ?? 0) + 1)
+  }
+
+  return Array.from(counts.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([mode, count]) => `${mode}:${count}`)
+    .join('|')
+}
+
+function summarizeUsedImagePaths(usages: readonly AzureImageAnswerUsage[]): string {
+  const paths = Array.from(new Set(
+    usages
+      .filter(usage => usage.usedInAnswer)
+      .map(usage => usage.imagePath),
+  ))
+  return paths.length > 0 ? paths.join(' | ') : ''
+}
+
+function logImageAnalysisRowDetails(
+  events: readonly AzureImageAnalysisEvent[],
+  usages: readonly AzureImageAnswerUsage[],
+): void {
+  if (events.length === 0) {
+    console.log('  image analyses: none')
+    return
+  }
+
+  const visionCount = events.filter(event => event.source === 'vision').length
+  const sidecarCount = events.filter(event => event.source === 'sidecar').length
+  console.log(
+    `  image analyses: ${events.length} ` +
+      `(vision=${visionCount}, sidecar=${sidecarCount})`,
+  )
+
+  for (const event of events) {
+    const usage = usages.find(candidate => (
+      candidate.agent === event.agent
+      && candidate.imagePath === event.imagePath
+      && candidate.source === event.source
+    ))
+    const usageText = usage?.usedInAnswer
+      ? `used_in_answer=${usage.usageMode}`
+      : 'used_in_answer=no'
+    console.log(
+      `    - ${event.source} | ${event.agent} | ${event.imagePath} | ${usageText}`,
+    )
+  }
+}
+
 function escapeCsvField(value: string): string {
   if (/["\r\n,]/.test(value)) {
     return `"${value.replace(/"/g, '""')}"`
@@ -151,6 +232,12 @@ function serializeCsv(rows: OutputRow[]): string {
     total_cached_input_tokens: '',
     total_output_tokens: '',
     estimated_cost_eur: '',
+    image_analysis_count: '',
+    image_vision_count: '',
+    image_sidecar_count: '',
+    answer_used_image_description: '',
+    answer_image_usage_modes: '',
+    answer_image_usage_paths: '',
   })
 
   const lines = [headers.join(',')]
@@ -338,33 +425,21 @@ async function judgeAnswer(
   }
 }
 
-async function chooseExistingInputCsv(): Promise<string> {
+function chooseExistingInputCsv(): string {
   const explicit = process.env['EVAL_INPUT_CSV']
   if (explicit) return path.resolve(explicit)
 
-  const preferred = path.resolve('d:\\Repos\\haysaidocs\\test_questions.csv')
-  const fallback = path.resolve('d:\\Repos\\haysaidocs\\test_querstions.csv')
-
-  const preferredExists = await readFile(preferred, 'utf8').then(() => true).catch(() => false)
-  if (preferredExists) return preferred
-
-  const fallbackExists = await readFile(fallback, 'utf8').then(() => true).catch(() => false)
-  if (fallbackExists) return fallback
-
-  return preferred
+  return DEFAULT_EVAL_INPUT_CSV
 }
 
-function buildDefaultOutputCsv(inputCsvPath: string): string {
+function buildDefaultOutputCsv(): string {
   const timestamp = new Date()
     .toISOString()
     .replace(/[-:]/g, '')
     .replace(/\..+/, '')
     .replace('T', '_')
 
-  return path.join(
-    path.dirname(inputCsvPath),
-    `azure_export_team_eval_results_${timestamp}.csv`,
-  )
+  return path.join(DEFAULT_EVAL_OUTPUT_DIR, `azure_export_team_eval_results_${timestamp}.csv`)
 }
 
 function parseEvaluationRows(rawCsv: string): EvaluationRow[] {
@@ -385,12 +460,13 @@ function parseEvaluationRows(rawCsv: string): EvaluationRow[] {
 }
 
 async function main(): Promise<void> {
-  const inputCsvPath = await chooseExistingInputCsv()
+  await loadLocalEnvFile(DEFAULT_LOCAL_ENV_PATH)
+  const inputCsvPath = chooseExistingInputCsv()
   const outputCsvPath = path.resolve(
-    process.env['EVAL_OUTPUT_CSV'] ?? buildDefaultOutputCsv(inputCsvPath),
+    process.env['EVAL_OUTPUT_CSV'] ?? buildDefaultOutputCsv(),
   )
   const configPath = process.env['AZURE_CONFIG_PATH'] ?? getDefaultAzureConfigPath()
-  const exportRoot = process.env['EXPORT_ROOT'] ?? 'd:\\Repos\\haysaidocs\\final_source'
+  const exportRoot = process.env['EXPORT_ROOT'] ?? DEFAULT_EXPORT_ROOT
   const maxRows = parseOptionalNumber(process.env['EVAL_LIMIT']) ?? Number.POSITIVE_INFINITY
   const tokenPrices: TokenPrices = {
     inputPer1M: parseOptionalNumber(process.env['AZURE_INPUT_PRICE_EUR_PER_1M_TOKENS'])
@@ -440,14 +516,76 @@ async function main(): Promise<void> {
   let successCount = 0
   let teamUsage = ZERO_USAGE
   let judgeUsage = ZERO_USAGE
+  let rowsWithImageAnalysis = 0
+  let rowsWithAnswerUsingImageDescription = 0
+  let totalImageAnalyses = 0
+  let totalVisionAnalyses = 0
+  let totalSidecarAnalyses = 0
+  const imageUsageModeCounts = new Map<string, number>()
+  const imageAggregates = new Map<string, ImageAggregate>()
 
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index]!
     console.log(`[${index + 1}/${rows.length}] ${row.question}`)
 
-    const teamResult = await runner.runQuestion(row.question, undefined, row.sourceHint)
+    const teamResult = await runner.runQuestion(
+      row.question,
+      message => console.log(`  ${message}`),
+      row.sourceHint,
+    )
     teamUsage = addUsage(teamUsage, teamResult.tokenUsage)
     if (teamResult.success) successCount++
+
+    const imageAnalysisEvents = teamResult.imageAnalysisEvents
+    const imageAnswerUsage = teamResult.imageAnswerUsage
+    const usedImageDescriptions = imageAnswerUsage.filter(usage => usage.usedInAnswer)
+    const visionCount = imageAnalysisEvents.filter(event => event.source === 'vision').length
+    const sidecarCount = imageAnalysisEvents.filter(event => event.source === 'sidecar').length
+
+    if (imageAnalysisEvents.length > 0) rowsWithImageAnalysis++
+    if (usedImageDescriptions.length > 0) rowsWithAnswerUsingImageDescription++
+    totalImageAnalyses += imageAnalysisEvents.length
+    totalVisionAnalyses += visionCount
+    totalSidecarAnalyses += sidecarCount
+
+    for (const usage of usedImageDescriptions) {
+      imageUsageModeCounts.set(
+        usage.usageMode,
+        (imageUsageModeCounts.get(usage.usageMode) ?? 0) + 1,
+      )
+    }
+
+    for (const event of imageAnalysisEvents) {
+      const aggregate = imageAggregates.get(event.imagePath) ?? {
+        analyses: 0,
+        visionAnalyses: 0,
+        sidecarAnalyses: 0,
+        analysisRows: new Set<number>(),
+        answerUsedRows: new Set<number>(),
+        agents: new Set<string>(),
+        usageModes: new Map<string, number>(),
+      }
+      aggregate.analyses += 1
+      aggregate.analysisRows.add(index + 1)
+      aggregate.agents.add(event.agent)
+      if (event.source === 'vision') aggregate.visionAnalyses += 1
+      if (event.source === 'sidecar') aggregate.sidecarAnalyses += 1
+
+      const relatedUsages = usedImageDescriptions.filter(usage => (
+        usage.imagePath === event.imagePath
+        && usage.agent === event.agent
+        && usage.source === event.source
+      ))
+      for (const usage of relatedUsages) {
+        aggregate.answerUsedRows.add(index + 1)
+        aggregate.usageModes.set(
+          usage.usageMode,
+          (aggregate.usageModes.get(usage.usageMode) ?? 0) + 1,
+        )
+      }
+
+      imageAggregates.set(event.imagePath, aggregate)
+    }
 
     let judgeResult: JudgeResult
     if (teamResult.success) {
@@ -483,6 +621,7 @@ async function main(): Promise<void> {
       `  running >=30% accuracy: ${lenientCorrectCount}/${index + 1} ` +
         `(${formatPercent(lenientCorrectCount / (index + 1))})`,
     )
+    logImageAnalysisRowDetails(imageAnalysisEvents, imageAnswerUsage)
     console.log()
 
     const totalUsage = addUsage(teamResult.tokenUsage, judgeResult.tokenUsage)
@@ -509,9 +648,16 @@ async function main(): Promise<void> {
       total_cached_input_tokens: String(totalUsage.cached_input_tokens ?? 0),
       total_output_tokens: String(totalUsage.output_tokens),
       estimated_cost_eur: formatEur(estimatedCostEur),
+      image_analysis_count: String(imageAnalysisEvents.length),
+      image_vision_count: String(visionCount),
+      image_sidecar_count: String(sidecarCount),
+      answer_used_image_description: String(usedImageDescriptions.length > 0),
+      answer_image_usage_modes: summarizeImageUsageModes(imageAnswerUsage),
+      answer_image_usage_paths: summarizeUsedImagePaths(imageAnswerUsage),
     })
   }
 
+  await mkdir(path.dirname(outputCsvPath), { recursive: true })
   await writeFile(outputCsvPath, serializeCsv(outputRows), 'utf8')
 
   const totalUsage = addUsage(teamUsage, judgeUsage)
@@ -533,6 +679,44 @@ async function main(): Promise<void> {
   console.log(`  total input:  ${totalUsage.input_tokens}`)
   console.log(`  total cached: ${totalUsage.cached_input_tokens ?? 0}`)
   console.log(`  total output: ${totalUsage.output_tokens}`)
+  console.log('\nImage analysis')
+  console.log(`  rows with image analysis: ${rowsWithImageAnalysis}/${rows.length}`)
+  console.log(`  total image analyses: ${totalImageAnalyses}`)
+  console.log(`  vision analyses: ${totalVisionAnalyses}`)
+  console.log(`  sidecar analyses: ${totalSidecarAnalyses}`)
+  console.log(
+    `  rows with answer using image description (heuristic): ` +
+      `${rowsWithAnswerUsingImageDescription}/${rows.length}`,
+  )
+  if (imageUsageModeCounts.size > 0) {
+    console.log(
+      `  usage modes: ${Array.from(imageUsageModeCounts.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([mode, count]) => `${mode}=${count}`)
+        .join(', ')}`,
+    )
+  }
+  if (imageAggregates.size > 0) {
+    console.log('  per-image report:')
+    for (const [imagePath, aggregate] of Array.from(imageAggregates.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+      const usageModes = Array.from(aggregate.usageModes.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([mode, count]) => `${mode}=${count}`)
+        .join(', ')
+      console.log(
+        `    - ${imagePath} | analyses=${aggregate.analyses} ` +
+          `(vision=${aggregate.visionAnalyses}, sidecar=${aggregate.sidecarAnalyses}) ` +
+          `| rows=${Array.from(aggregate.analysisRows).sort((a, b) => a - b).join(',')} ` +
+          `| answer_used_rows=${
+            aggregate.answerUsedRows.size > 0
+              ? Array.from(aggregate.answerUsedRows).sort((a, b) => a - b).join(',')
+              : 'none'
+          }` +
+          `${usageModes ? ` | usage_modes=${usageModes}` : ''}` +
+          ` | agents=${Array.from(aggregate.agents).sort().join(',')}`,
+      )
+    }
+  }
 
   console.log(`\nEstimated cost (EUR): ${totalEstimatedCostEur.toFixed(6)}`)
   console.log(
