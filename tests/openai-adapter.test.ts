@@ -108,6 +108,7 @@ describe('OpenAIAdapter', () => {
       expect(callArgs.model).toBe('test-model')
       expect(callArgs.stream).toBe(false)
       expect(callArgs.max_tokens).toBe(1024)
+      expect(callArgs.max_completion_tokens).toBeUndefined()
 
       expect(result).toEqual({
         id: 'chatcmpl-123',
@@ -116,6 +117,16 @@ describe('OpenAIAdapter', () => {
         stop_reason: 'end_turn',
         usage: { input_tokens: 10, output_tokens: 5 },
       })
+    })
+
+    it('uses max_completion_tokens for GPT-5 family models', async () => {
+      mockCreate.mockResolvedValue(makeCompletion())
+
+      await adapter.chat([textMsg('user', 'Hi')], chatOpts({ model: 'gpt-5.1-chat' }))
+
+      const callArgs = mockCreate.mock.calls[0][0]
+      expect(callArgs.max_completion_tokens).toBe(1024)
+      expect(callArgs.max_tokens).toBeUndefined()
     })
 
     it('passes tools as OpenAI format', async () => {
@@ -141,6 +152,17 @@ describe('OpenAIAdapter', () => {
       await adapter.chat([textMsg('user', 'Hi')], chatOpts({ temperature: 0.3 }))
 
       expect(mockCreate.mock.calls[0][0].temperature).toBe(0.3)
+    })
+
+    it('omits temperature for GPT-5 family models', async () => {
+      mockCreate.mockResolvedValue(makeCompletion())
+
+      await adapter.chat(
+        [textMsg('user', 'Hi')],
+        chatOpts({ model: 'gpt-5.1-chat', temperature: 0 }),
+      )
+
+      expect(mockCreate.mock.calls[0][0].temperature).toBeUndefined()
     })
 
     it('passes abortSignal to request options', async () => {
@@ -237,6 +259,22 @@ describe('OpenAIAdapter', () => {
       const callArgs = mockCreate.mock.calls[0][0]
       expect(callArgs.stream).toBe(true)
       expect(callArgs.stream_options).toEqual({ include_usage: true })
+      expect(callArgs.max_tokens).toBe(1024)
+      expect(callArgs.max_completion_tokens).toBeUndefined()
+    })
+
+    it('uses max_completion_tokens for GPT-5 streaming requests', async () => {
+      mockCreate.mockResolvedValue(makeChunks([
+        textChunk('Hi', 'stop', { prompt_tokens: 5, completion_tokens: 2 }),
+      ]))
+
+      await collectEvents(
+        adapter.stream([textMsg('user', 'Hi')], chatOpts({ model: 'gpt-5.1-chat' })),
+      )
+
+      const callArgs = mockCreate.mock.calls[0][0]
+      expect(callArgs.max_completion_tokens).toBe(1024)
+      expect(callArgs.max_tokens).toBeUndefined()
     })
 
     it('yields text events from content deltas', async () => {

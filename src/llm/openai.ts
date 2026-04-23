@@ -49,8 +49,11 @@ import type {
 } from '../types.js'
 
 import {
+  buildOpenAITokenLimit,
+  buildOpenAITemperature,
   toOpenAITool,
   fromOpenAICompletion,
+  getCachedPromptTokens,
   normalizeFinishReason,
   buildOpenAIMessageList,
 } from './openai-common.js'
@@ -95,8 +98,8 @@ export class OpenAIAdapter implements LLMAdapter {
       {
         model: options.model,
         messages: openAIMessages,
-        max_tokens: options.maxTokens,
-        temperature: options.temperature,
+        ...buildOpenAITokenLimit(options.model, options.maxTokens),
+        ...buildOpenAITemperature(options.model, options.temperature),
         tools: options.tools ? options.tools.map(toOpenAITool) : undefined,
         stream: false,
       },
@@ -133,8 +136,8 @@ export class OpenAIAdapter implements LLMAdapter {
       {
         model: options.model,
         messages: openAIMessages,
-        max_tokens: options.maxTokens,
-        temperature: options.temperature,
+        ...buildOpenAITokenLimit(options.model, options.maxTokens),
+        ...buildOpenAITemperature(options.model, options.temperature),
         tools: options.tools ? options.tools.map(toOpenAITool) : undefined,
         stream: true,
         stream_options: { include_usage: true },
@@ -150,6 +153,7 @@ export class OpenAIAdapter implements LLMAdapter {
     let finalFinishReason: string = 'stop'
     let inputTokens = 0
     let outputTokens = 0
+    let cachedInputTokens = 0
 
     // tool_calls are streamed piecemeal; key = tool call index
     const toolCallBuffers = new Map<
@@ -169,6 +173,7 @@ export class OpenAIAdapter implements LLMAdapter {
         if (chunk.usage !== null && chunk.usage !== undefined) {
           inputTokens = chunk.usage.prompt_tokens
           outputTokens = chunk.usage.completion_tokens
+          cachedInputTokens = getCachedPromptTokens(chunk.usage)
         }
 
         const choice: ChatCompletionChunk.Choice | undefined = chunk.choices[0]
@@ -266,7 +271,9 @@ export class OpenAIAdapter implements LLMAdapter {
         content: doneContent,
         model: completionModel,
         stop_reason: resolvedStopReason,
-        usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+        usage: cachedInputTokens > 0
+          ? { input_tokens: inputTokens, output_tokens: outputTokens, cached_input_tokens: cachedInputTokens }
+          : { input_tokens: inputTokens, output_tokens: outputTokens },
       }
 
       const doneEvent: StreamEvent = { type: 'done', data: finalResponse }

@@ -271,9 +271,13 @@ async function isRipgrepAvailable(): Promise<boolean> {
   if (rgAvailableCache !== undefined) return rgAvailableCache
 
   rgAvailableCache = await new Promise<boolean>((resolve) => {
-    const child = spawn('rg', ['--version'], { stdio: 'ignore' })
-    child.on('close', (code) => resolve(code === 0))
-    child.on('error', () => resolve(false))
+    try {
+      const child = spawn('rg', ['--version'], { stdio: 'ignore' })
+      child.on('close', (code) => resolve(code === 0))
+      child.on('error', () => resolve(false))
+    } catch {
+      resolve(false)
+    }
   })
 
   return rgAvailableCache

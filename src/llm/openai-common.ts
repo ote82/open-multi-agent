@@ -10,6 +10,7 @@ import OpenAI from 'openai'
 import type {
   ChatCompletion,
   ChatCompletionAssistantMessageParam,
+  ChatCompletionChunk,
   ChatCompletionMessageParam,
   ChatCompletionMessageToolCall,
   ChatCompletionTool,
@@ -27,6 +28,30 @@ import type {
 } from '../types.js'
 import { extractToolCallsFromText } from '../tool/text-tool-extractor.js'
 
+export function getCachedPromptTokens(
+  usage: ChatCompletion['usage'] | ChatCompletionChunk['usage'] | null | undefined,
+): number {
+  const details = usage?.prompt_tokens_details as { cached_tokens?: unknown } | undefined
+  const cachedTokens = details?.cached_tokens
+  return typeof cachedTokens === 'number' && Number.isFinite(cachedTokens)
+    ? cachedTokens
+    : 0
+}
+
+function buildTokenUsage(usage: ChatCompletion['usage']) {
+  const cachedInputTokens = getCachedPromptTokens(usage)
+  return cachedInputTokens > 0
+    ? {
+        input_tokens: usage?.prompt_tokens ?? 0,
+        output_tokens: usage?.completion_tokens ?? 0,
+        cached_input_tokens: cachedInputTokens,
+      }
+    : {
+        input_tokens: usage?.prompt_tokens ?? 0,
+        output_tokens: usage?.completion_tokens ?? 0,
+      }
+}
+
 // ---------------------------------------------------------------------------
 // Framework → OpenAI
 // ---------------------------------------------------------------------------
@@ -43,6 +68,49 @@ export function toOpenAITool(tool: LLMToolDef): ChatCompletionTool {
       parameters: tool.inputSchema as Record<string, unknown>,
     },
   }
+}
+
+/**
+ * Choose the correct OpenAI chat-completions token-limit parameter for the
+ * target model family.
+ *
+ * Newer reasoning-capable families such as GPT-5 and the `o*` models reject
+ * `max_tokens` and require `max_completion_tokens` instead.
+ */
+export function buildOpenAITokenLimit(
+  model: string,
+  maxTokens: number | undefined,
+): { max_tokens?: number; max_completion_tokens?: number } {
+  if (maxTokens === undefined) return {}
+
+  const normalized = model.toLowerCase()
+  const usesMaxCompletionTokens = /^(gpt-5|o1|o3|o4)/.test(normalized)
+
+  return usesMaxCompletionTokens
+    ? { max_completion_tokens: maxTokens }
+    : { max_tokens: maxTokens }
+}
+
+/**
+ * Choose whether to send an explicit temperature override for the target
+ * OpenAI-compatible model family.
+ *
+ * Azure GPT-5 chat deployments currently reject non-default temperature
+ * overrides and require the default behavior instead. Omitting the field keeps
+ * the request compatible while preserving existing behavior for older models.
+ */
+export function buildOpenAITemperature(
+  model: string,
+  temperature: number | undefined,
+): { temperature?: number } {
+  if (temperature === undefined) return {}
+
+  const normalized = model.toLowerCase()
+  const rejectsTemperatureOverride = /^gpt-5/.test(normalized)
+
+  return rejectsTemperatureOverride
+    ? {}
+    : { temperature }
 }
 
 /**
@@ -247,10 +315,7 @@ export function fromOpenAICompletion(
     content,
     model: completion.model,
     stop_reason: stopReason,
-    usage: {
-      input_tokens: completion.usage?.prompt_tokens ?? 0,
-      output_tokens: completion.usage?.completion_tokens ?? 0,
-    },
+    usage: buildTokenUsage(completion.usage),
   }
 }
 

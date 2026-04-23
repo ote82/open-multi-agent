@@ -23,6 +23,8 @@
  * ```
  */
 
+import { setMaxListeners } from 'node:events'
+
 import type {
   AgentConfig,
   AgentState,
@@ -58,16 +60,26 @@ function mergeAbortSignals(a: AbortSignal, b: AbortSignal): AbortSignal {
   const controller = new AbortController()
   if (a.aborted || b.aborted) { controller.abort(); return controller.signal }
   const abort = () => controller.abort()
+  setMaxListeners(0, a, b, controller.signal)
   a.addEventListener('abort', abort, { once: true })
   b.addEventListener('abort', abort, { once: true })
   return controller.signal
 }
 
+function relaxAbortSignalListenerLimit(signal: AbortSignal | undefined): void {
+  if (!signal) return
+  setMaxListeners(0, signal)
+}
+
 function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
-  return {
+  const cachedInputTokens = (a.cached_input_tokens ?? 0) + (b.cached_input_tokens ?? 0)
+  const usage = {
     input_tokens: a.input_tokens + b.input_tokens,
     output_tokens: a.output_tokens + b.output_tokens,
   }
+  return cachedInputTokens > 0
+    ? { ...usage, cached_input_tokens: cachedInputTokens }
+    : usage
 }
 
 // ---------------------------------------------------------------------------
@@ -317,12 +329,14 @@ export class Agent {
       const timeoutSignal = this.config.timeoutMs !== undefined && this.config.timeoutMs > 0
         ? AbortSignal.timeout(this.config.timeoutMs)
         : undefined
+      relaxAbortSignalListenerLimit(timeoutSignal)
       // Merge caller-provided abortSignal with the timeout signal so that
       // either cancellation source is respected.
       const callerAbort = callerOptions?.abortSignal
       const effectiveAbort = timeoutSignal && callerAbort
         ? mergeAbortSignals(timeoutSignal, callerAbort)
         : timeoutSignal ?? callerAbort
+      relaxAbortSignalListenerLimit(effectiveAbort)
       const runOptions: RunOptions = {
         ...callerOptions,
         onMessage: internalOnMessage,
@@ -513,6 +527,7 @@ export class Agent {
       const timeoutSignal = this.config.timeoutMs !== undefined && this.config.timeoutMs > 0
         ? AbortSignal.timeout(this.config.timeoutMs)
         : undefined
+      relaxAbortSignalListenerLimit(timeoutSignal)
 
       for await (const event of runner.stream(messages, timeoutSignal ? { abortSignal: timeoutSignal } : {})) {
         if (event.type === 'done') {

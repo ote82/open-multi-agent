@@ -55,6 +55,7 @@ import type {
   TeamInfo,
   TeamRunResult,
   TokenUsage,
+  ToolDefinition,
 } from '../types.js'
 import type { RunOptions } from '../agent/runner.js'
 import { Agent } from '../agent/agent.js'
@@ -197,10 +198,14 @@ export function selectBestAgent(goal: string, agents: AgentConfig[]): AgentConfi
 // ---------------------------------------------------------------------------
 
 function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
-  return {
+  const cachedInputTokens = (a.cached_input_tokens ?? 0) + (b.cached_input_tokens ?? 0)
+  const usage = {
     input_tokens: a.input_tokens + b.input_tokens,
     output_tokens: a.output_tokens + b.output_tokens,
   }
+  return cachedInputTokens > 0
+    ? { ...usage, cached_input_tokens: cachedInputTokens }
+    : usage
 }
 
 function resolveTokenBudget(primary?: number, fallback?: number): number | undefined {
@@ -211,18 +216,23 @@ function resolveTokenBudget(primary?: number, fallback?: number): number | undef
 
 /**
  * Build a minimal {@link Agent} with its own fresh registry/executor.
+ * Registers built-ins, optional team-scoped custom tools, and agent custom tools.
  * Pool workers pass `includeDelegateTool` so `delegate_to_agent` is available during `runTeam` / `runTasks`.
  */
 function buildAgent(
   config: AgentConfig,
-  toolRegistration?: { readonly includeDelegateTool?: boolean },
+  options?: {
+    readonly includeDelegateTool?: boolean
+    readonly customTools?: readonly ToolDefinition[]
+  },
 ): Agent {
   const registry = new ToolRegistry()
-  registerBuiltInTools(registry, toolRegistration)
-  if (config.customTools) {
-    for (const tool of config.customTools) {
-      registry.register(tool, { runtimeAdded: true })
-    }
+  registerBuiltInTools(registry, { includeDelegateTool: options?.includeDelegateTool })
+  for (const tool of options?.customTools ?? []) {
+    registry.register(tool, { runtimeAdded: true })
+  }
+  for (const tool of config.customTools ?? []) {
+    registry.register(tool, { runtimeAdded: true })
   }
   const executor = new ToolExecutor(registry, {
     ...(config.maxToolOutputChars !== undefined
@@ -474,7 +484,10 @@ function buildTaskAgentTeamInfo(
       baseURL: targetConfig.baseURL ?? ctx.config.defaultBaseURL,
       apiKey: targetConfig.apiKey ?? ctx.config.defaultApiKey,
     }
-    const tempAgent = buildAgent(effective, { includeDelegateTool: true })
+    const tempAgent = buildAgent(effective, {
+      includeDelegateTool: true,
+      customTools: ctx.team.config.customTools ?? [],
+    })
 
     const nestedTeam = buildTaskAgentTeamInfo(
       ctx,
@@ -1003,7 +1016,7 @@ export class OpenMultiAgent {
         apiKey: bestAgent.apiKey ?? this.config.defaultApiKey,
         maxTokenBudget: effectiveBudget,
       }
-      const agent = buildAgent(effective)
+      const agent = buildAgent(effective, { customTools: team.config.customTools ?? [] })
 
       this.config.onProgress?.({
         type: 'agent_start',
@@ -1152,7 +1165,7 @@ export class OpenMultiAgent {
     // ------------------------------------------------------------------
     // Step 4: Build pool and execute
     // ------------------------------------------------------------------
-    const pool = this.buildPool(agentConfigs)
+    const pool = this.buildPool(team)
     const ctx: RunContext = {
       team,
       pool,
@@ -1272,7 +1285,7 @@ export class OpenMultiAgent {
 
     scheduler.autoAssign(queue, agentConfigs)
 
-    const pool = this.buildPool(agentConfigs)
+    const pool = this.buildPool(team)
     const agentResults = new Map<string, AgentRunResult>()
     const ctx: RunContext = {
       team,
@@ -1553,7 +1566,9 @@ export class OpenMultiAgent {
   }
 
   /** Build an {@link AgentPool} from a list of agent configurations. */
-  private buildPool(agentConfigs: AgentConfig[]): AgentPool {
+  private buildPool(team: Team): AgentPool {
+    const agentConfigs = team.getAgents()
+    const customTools = team.config.customTools ?? []
     const pool = new AgentPool(this.config.maxConcurrency)
     for (const config of agentConfigs) {
       const effective: AgentConfig = {
@@ -1563,7 +1578,10 @@ export class OpenMultiAgent {
         baseURL: config.baseURL ?? this.config.defaultBaseURL,
         apiKey: config.apiKey ?? this.config.defaultApiKey,
       }
-      pool.add(buildAgent(effective, { includeDelegateTool: true }))
+      pool.add(buildAgent(effective, {
+        includeDelegateTool: true,
+        customTools,
+      }))
     }
     return pool
   }

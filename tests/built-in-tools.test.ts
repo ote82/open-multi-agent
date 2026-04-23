@@ -26,13 +26,33 @@ const defaultContext: ToolUseContext = {
 }
 
 let tmpDir: string
+const BASH_TEST_TIMEOUT_MS = process.platform === 'win32' ? 15_000 : 5_000
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function possibleShellCwds(dir: string): string[] {
+  const normalized = dir.replace(/\\/g, '/')
+  const driveMatch = /^([A-Za-z]):\/(.*)$/.exec(normalized)
+  if (!driveMatch) return [dir, normalized]
+  return [dir, normalized, `/mnt/${driveMatch[1]!.toLowerCase()}/${driveMatch[2]}`]
+}
 
 beforeEach(async () => {
   tmpDir = await mkdtemp(join(tmpdir(), 'oma-test-'))
 })
 
 afterEach(async () => {
-  await rm(tmpDir, { recursive: true, force: true })
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      await rm(tmpDir, { recursive: true, force: true })
+      return
+    } catch (err) {
+      if (attempt === 5) throw err
+      await sleep(100 * attempt)
+    }
+  }
 })
 
 // ===========================================================================
@@ -277,7 +297,7 @@ describe('bash', () => {
 
     expect(result.isError).toBe(false)
     expect(result.data).toContain('hello bash')
-  })
+  }, BASH_TEST_TIMEOUT_MS)
 
   it('captures stderr on failed command', async () => {
     const result = await bashTool.execute(
@@ -286,7 +306,7 @@ describe('bash', () => {
     )
 
     expect(result.isError).toBe(true)
-  })
+  }, BASH_TEST_TIMEOUT_MS)
 
   it('supports custom working directory', async () => {
     const result = await bashTool.execute(
@@ -295,8 +315,8 @@ describe('bash', () => {
     )
 
     expect(result.isError).toBe(false)
-    expect(result.data).toContain(tmpDir)
-  })
+    expect(possibleShellCwds(tmpDir).some((cwd) => result.data.includes(cwd))).toBe(true)
+  }, BASH_TEST_TIMEOUT_MS)
 
   it('returns exit code for failing commands', async () => {
     const result = await bashTool.execute(
@@ -306,7 +326,7 @@ describe('bash', () => {
 
     expect(result.isError).toBe(true)
     expect(result.data).toContain('42')
-  })
+  }, BASH_TEST_TIMEOUT_MS)
 
   it('handles commands with no output', async () => {
     const result = await bashTool.execute(
@@ -316,7 +336,7 @@ describe('bash', () => {
 
     expect(result.isError).toBe(false)
     expect(result.data).toContain('command completed with no output')
-  })
+  }, BASH_TEST_TIMEOUT_MS)
 })
 
 // ===========================================================================

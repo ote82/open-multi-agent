@@ -6,6 +6,7 @@ import {
   fromOpenAICompletion,
   normalizeFinishReason,
   buildOpenAIMessageList,
+  buildOpenAITemperature,
 } from '../src/llm/openai-common.js'
 import type {
   ContentBlock,
@@ -27,6 +28,12 @@ describe('createAdapter', () => {
   it('creates an openai adapter', async () => {
     const adapter = await createAdapter('openai', 'test-key')
     expect(adapter.name).toBe('openai')
+  })
+
+  it('creates an azure adapter', async () => {
+    process.env['OPENAI_API_VERSION'] = '2024-12-01-preview'
+    const adapter = await createAdapter('azure', 'test-key', 'https://example.openai.azure.com')
+    expect(adapter.name).toBe('azure')
   })
 
   it('creates a grok adapter', async () => {
@@ -89,6 +96,16 @@ describe('toOpenAITool', () => {
     expect(result.function.name).toBe('search')
     expect(result.function.description).toBe('Search the web')
     expect(result.function.parameters).toEqual(tool.inputSchema)
+  })
+})
+
+describe('buildOpenAITemperature', () => {
+  it('omits temperature for GPT-5 family models', () => {
+    expect(buildOpenAITemperature('gpt-5.1-chat', 0)).toEqual({})
+  })
+
+  it('passes temperature through for non-GPT-5 models', () => {
+    expect(buildOpenAITemperature('gpt-4o', 0.3)).toEqual({ temperature: 0.3 })
   })
 })
 

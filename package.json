@@ -32,6 +32,11 @@
     "test:coverage": "vitest run --coverage",
     "lint": "tsc --noEmit",
     "test:e2e": "RUN_E2E=1 vitest run tests/e2e/",
+    "test:e2e:azure-export-team": "tsx tests/e2e/azure-export-team-eval.ts",
+    "test:e2e:azure-collaborative-team": "tsx tests/e2e/azure-collaborative-team-eval.ts",
+    "example:azure": "tsx examples/16-azure-single-agent.ts",
+    "example:azure-export-team": "tsx examples/17-azure-export-team.ts",
+    "example:azure-collaborative-team": "tsx examples/18-azure-collaborative-team.ts",
     "prepublishOnly": "npm run build"
   },
   "keywords": [

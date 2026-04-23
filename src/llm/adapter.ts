@@ -38,7 +38,7 @@ import type { LLMAdapter } from '../types.js'
  * Additional providers can be integrated by implementing {@link LLMAdapter}
  * directly and bypassing this factory.
  */
-export type SupportedProvider = 'anthropic' | 'azure-openai' | 'copilot' | 'deepseek' | 'grok' | 'minimax' | 'openai' | 'gemini'
+export type SupportedProvider = 'anthropic' | 'azure' | 'azure-openai' | 'copilot' | 'deepseek' | 'grok' | 'minimax' | 'openai' | 'gemini'
 
 /**
  * Instantiate the appropriate {@link LLMAdapter} for the given provider.
@@ -46,7 +46,8 @@ export type SupportedProvider = 'anthropic' | 'azure-openai' | 'copilot' | 'deep
  * API keys fall back to the standard environment variables when not supplied
  * explicitly:
  * - `anthropic`    → `ANTHROPIC_API_KEY`
- * - `azure-openai` → `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_DEPLOYMENT`
+ * - `azure` / `azure-openai`
+ *                  → `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_DEPLOYMENT`
  * - `openai`       → `OPENAI_API_KEY`
  * - `gemini`       → `GEMINI_API_KEY` / `GOOGLE_API_KEY`
  * - `grok`         → `XAI_API_KEY`
@@ -72,6 +73,10 @@ export async function createAdapter(
     case 'anthropic': {
       const { AnthropicAdapter } = await import('./anthropic.js')
       return new AnthropicAdapter(apiKey, baseURL)
+    }
+    case 'azure': {
+      const { AzureOpenAIAdapter } = await import('./azure.js')
+      return new AzureOpenAIAdapter(apiKey, baseURL)
     }
     case 'copilot': {
       if (baseURL) {

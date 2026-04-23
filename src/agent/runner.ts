@@ -179,10 +179,14 @@ function extractToolUseBlocks(content: readonly ContentBlock[]): ToolUseBlock[] 
 
 /** Add two {@link TokenUsage} values together, returning a new object. */
 function addTokenUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
-  return {
+  const cachedInputTokens = (a.cached_input_tokens ?? 0) + (b.cached_input_tokens ?? 0)
+  const usage = {
     input_tokens: a.input_tokens + b.input_tokens,
     output_tokens: a.output_tokens + b.output_tokens,
   }
+  return cachedInputTokens > 0
+    ? { ...usage, cached_input_tokens: cachedInputTokens }
+    : usage
 }
 
 const ZERO_USAGE: TokenUsage = { input_tokens: 0, output_tokens: 0 }
@@ -514,7 +518,9 @@ export class AgentRunner {
       if (event.type === 'done') {
         Object.assign(accumulated, event.data)
       } else if (event.type === 'error') {
-        throw event.data
+        throw event.data instanceof Error
+          ? event.data
+          : new Error(String(event.data))
       }
     }
 
